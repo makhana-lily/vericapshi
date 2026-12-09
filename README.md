@@ -2,7 +2,7 @@
 
 turn any video into a vertical 1080×1920 clip with auto captions. Fully browser based.
 
-**use it here:** https://makhana-lily.github.io/verticapi/
+**Check it out**: https://makhana-lily.github.io/verticapi/
 
 features:
 - blurred background or full-frame crops
