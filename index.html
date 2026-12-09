@@ -186,6 +186,10 @@
   .caprow button { padding: 7px 4px; font: 600 .85rem "Ranade", system-ui, sans-serif; color: var(--muted); font-variant-numeric: tabular-nums; }
   .caprow input { padding: 8px 10px; }
   .caprow.now input { border-color: var(--gold); box-shadow: 0 0 0 1px var(--gold); }
+  .cliprow { display: grid; grid-template-columns: 64px 1fr auto; gap: 10px; align-items: center; margin: 4px 0; }
+  .cliprow button { padding: 6px 4px; font-weight: 700; }
+  .cliprow span { color: var(--muted); font-variant-numeric: tabular-nums; }
+  .cliprow b { font-weight: 600; font-variant-numeric: tabular-nums; }
 </style>
 </head>
 <body>
@@ -359,6 +363,20 @@
       </div>
     </div>
 
+    <div class="panel" data-page="Clips" hidden>
+      <h2>Clips</h2>
+      <div class="row">
+        <label for="clipLen">Split into</label>
+        <select id="clipLen"><option value="0">Don't split (whole video)</option></select>
+        <span></span>
+      </div>
+      <p class="hint" id="clipHint">Open a video to get a suggestion.</p>
+      <label class="check"><input type="checkbox" id="natural"> Cut at natural pauses</label>
+      <p class="hint">Moves each cut up to 15 seconds to the end of a sentence, a pause or a scene change, so clips don't stop mid-word.</p>
+      <div class="caplist" id="clipList"></div>
+      <p class="hint" id="clipNote"></p>
+    </div>
+
     <div class="panel" data-page="Process" hidden>
       <h2>Process</h2>
       <div class="notice" id="unsupported" hidden></div>
@@ -403,6 +421,7 @@ const MEDIAPIPE_WASM = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.3
 const FACE_MODEL = "https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite";
 const PERSON_MODEL = "https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/float16/1/efficientdet_lite0.tflite";
 const TRANSFORMERS = "https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.8.1";
+const FFLATE = "https://cdn.jsdelivr.net/npm/fflate@0.8.4/esm/browser.js";
 
 //fonts: name, weight, google font?
 const FONTS = [
@@ -426,6 +445,7 @@ const W = 1080, H = 1920;
 const DEFAULTS = {
   layout: "blur", zoom: 1.25, blur: 28, ax: 0.5, ay: 0.5, fillPos: 0.5, auto: true,
   caps: true, review: true, grouping: "sentence", lang: "en", model: "",
+  clipLen: 0, natural: true,
   ypos: 0.33, width: 0.92, lines: 2,
   previewCaps: true, font: "Arial", size: 90, color: "#ffffff", outlineColor: "#000000", outline: 6,
   shadow: true, upper: false, highlight: false, hlColor: "#ffcf3f",
@@ -984,6 +1004,7 @@ async function sync() {
         : "The crop stays centered on your anchor point for the whole video.";
   $("lang").value = S.lang;
   $("grouping").value = S.grouping;
+  $("natural").checked = S.natural;
   $("model").value = S.model;
   $("font").value = S.font;
   $("hlColor").disabled = !S.highlight;
@@ -1018,6 +1039,8 @@ $("anchorReset").onclick = () => { S.ax = 0.5; S.ay = 0.5; sync(); };
 document.addEventListener("keydown", e => { if (e.key === "Escape" && placing) setPlacing(false); });
 $("lang").onchange = e => { S.lang = e.target.value; sync(); };
 $("grouping").onchange = e => { S.grouping = e.target.value; sync(); };
+$("clipLen").onchange = e => { S.clipLen = +e.target.value; renderClipList(); updateButtons(); };
+$("natural").onchange = e => { S.natural = e.target.checked; renderClipList(); };
 $("model").onchange = e => { S.model = e.target.value; sync(); };
 $("font").onchange = e => {
   if (e.target.value === "__upload") { e.target.value = S.font; $("fontFile").click(); return; }
@@ -1053,6 +1076,8 @@ function load(file) {
   $("fname").textContent = `${file.name} · ${(file.size / 1048576).toFixed(1)} MB`;
   hasVideo = false;
   video.src = URL.createObjectURL(file);
+  clipDuration = 0; renderClipList();
+  video.onloadedmetadata = () => setupClips(video.duration, true);
   video.onloadeddata = () => {
     hasVideo = true;
     $("play").disabled = $("seek").disabled = false;
@@ -1302,6 +1327,7 @@ async function analyze(file) {
     setStep("model", "skip"); setStep("transcribe", "skip");
   }
   refreshPreviewCaps();
+  if (!clipDuration) setupClips(A.duration, true); else { clipDuration = A.duration; renderClipList(); }
 }
 
 async function ensureFaces() {
@@ -1314,8 +1340,11 @@ async function ensureFaces() {
   }
 }
 
-async function renderVideo() {
-  const { M, vTrack, t0, duration, fps, sw, sh, audioBuffers } = A;
+async function renderVideo(range = null, onProgress = null) {
+  const { M, vTrack, t0, fps, sw, sh } = A;
+  const a = range ? range.a : 0, b = range ? range.b : A.duration, duration = b - a;
+  const audioBuffers = range ? audioRange(A.audioBuffers, a, b) : A.audioBuffers.map(x => x.buffer);
+  const progress = onProgress || (f => setStep("export", "active", f));
   await ensureFont();
   await ensureFaces();
   const vw = visibleWidth(sw, sh);
@@ -1324,12 +1353,15 @@ async function renderVideo() {
   const xAt = useFaces ? cameraFor(vw) : () => man.cx;
   const cy = useFaces ? sh / 2 : man.cy;
 
-  setStep("export", "active", 0);
+  progress(0);
   const canvas = document.createElement("canvas");
   canvas.width = W; canvas.height = H;
   const c = canvas.getContext("2d");
   const draw = makeRenderer(c);
-  const caps = S.caps && A.words ? buildCaptions(A.words, c) : [];
+  //only this clip's words, moved to start at 0
+  const words = !A.words ? null : !range ? A.words : A.words.filter(w => w.start >= a && w.start < b)
+    .map(w => ({ word: w.word, start: w.start - a, end: Math.min(w.end, b) - a }));
+  const caps = S.caps && words ? buildCaptions(words, c) : [];
 
   const vCodec = await M.getFirstEncodableVideoCodec(["avc", "vp9", "av1"], { width: W, height: H });
   if (!vCodec) throw new Error("This browser can't encode video. Try the latest Chrome or Edge.");
@@ -1339,7 +1371,7 @@ async function renderVideo() {
 
   let aSource = null;
   if (audioBuffers.length) {
-    const first = audioBuffers[0].buffer;
+    const first = audioBuffers[0];
     const aCodec = await M.getFirstEncodableAudioCodec(["aac", "opus"], {
       numberOfChannels: first.numberOfChannels, sampleRate: first.sampleRate, bitrate: 192e3,
     });
@@ -1352,20 +1384,22 @@ async function renderVideo() {
 
   const videoLoop = (async () => {
     const sink = new M.CanvasSink(vTrack, { poolSize: 2 });
-    for await (const { canvas: frame, timestamp, duration: d } of sink.canvases()) {
+    for await (const { canvas: frame, timestamp, duration: d } of sink.canvases(t0 + a, t0 + b)) {
       checkCancel();
-      const t = timestamp - t0;
-      draw(frame, sw, sh, xAt(t), cy);
+      let t = timestamp - t0 - a, dur = d;
+      if (t < 0) { dur += t; t = 0; }  //frame that started before the cut
+      if (dur <= 0 || t >= duration) continue;
+      draw(frame, sw, sh, xAt(t + a), cy);
       const j = captionIndexAt(caps, t);
       if (j >= 0) drawCaption(c, caps[j], t);
-      await vSource.add(t, d);
-      setStep("export", "active", Math.min(1, t / duration));
+      await vSource.add(t, Math.min(dur, duration - t));
+      progress(Math.min(1, t / duration));
     }
     vSource.close();
   })();
   const audioLoop = (async () => {
     if (!aSource) return;
-    for (const { buffer } of audioBuffers) { checkCancel(); await aSource.add(buffer); }
+    for (const buffer of audioBuffers) { checkCancel(); await aSource.add(buffer); }
     aSource.close();
   })();
   try {
@@ -1375,8 +1409,25 @@ async function renderVideo() {
     try { await output.cancel(); } catch (_) {}
     throw e;
   }
-  setStep("export", "done");
-  return { blob: new Blob([output.target.buffer], { type: "video/mp4" }), captions: caps.length };
+  if (!onProgress) setStep("export", "done");
+  return { bytes: new Uint8Array(output.target.buffer), captions: caps.length };
+}
+
+//audio for a clip, trimmed exact
+function audioRange(buffers, a, b) {
+  const out = [];
+  for (const { buffer, timestamp } of buffers) {
+    const s = timestamp, e = timestamp + buffer.duration;
+    if (e <= a || s >= b) continue;
+    const sr = buffer.sampleRate;
+    const i0 = Math.max(0, Math.round((a - s) * sr)), i1 = Math.min(buffer.length, Math.round((b - s) * sr));
+    if (i1 <= i0) continue;
+    if (i0 === 0 && i1 === buffer.length) { out.push(buffer); continue; }
+    const part = new AudioBuffer({ length: i1 - i0, numberOfChannels: buffer.numberOfChannels, sampleRate: sr });
+    for (let ch = 0; ch < buffer.numberOfChannels; ch++) part.copyToChannel(buffer.getChannelData(ch).subarray(i0, i1), ch);
+    out.push(part);
+  }
+  return out;
 }
 
 //face tracking: scan for cuts + faces, then plan the crop per shot
@@ -1686,6 +1737,156 @@ async function transcribe(audio) {
   return words;
 }
 
+//clips
+const CLIP_LENGTHS = [30, 60, 90, 120, 180, 300, 600];
+let clipDuration = 0;
+const lenName = L => L < 60 ? `${L} sec` : L % 60 ? `${L / 60} min` : `${L / 60} min`;
+function suggestClipLen(D) {
+  if (D <= 75) return 0;
+  if (D <= 20 * 60) return 60;
+  if (D <= 45 * 60) return 120;
+  return 180;
+}
+function setupClips(D, fresh) {
+  if (!D || !isFinite(D)) return;
+  clipDuration = D;
+  const sel = $("clipLen"), sug = suggestClipLen(D);
+  if (fresh) S.clipLen = sug;
+  sel.innerHTML = "";
+  const add = (v, text) => { const o = document.createElement("option"); o.value = v; o.textContent = text; sel.appendChild(o); };
+  add(0, `Don't split (whole video)${sug === 0 ? " · suggested" : ""}`);
+  for (const L of CLIP_LENGTHS) {
+    const n = Math.round(D / L);
+    if (n < 2 || n > 100) continue;
+    add(L, `${lenName(L)} clips · ${n} clips${L === sug ? " · suggested" : ""}`);
+  }
+  if (![...sel.options].some(o => +o.value === S.clipLen)) S.clipLen = sug;
+  sel.value = S.clipLen;
+  renderClipList();
+}
+
+//good cut spots: sentence ends, pauses, scene cuts, quiet bits
+let quietCache = null;
+function quietEnvelope() {
+  if (quietCache && quietCache.key === A.key) return quietCache.env;
+  const env = new Float32Array(Math.ceil(A.duration * 10) + 1);  //loudness every 0.1s
+  for (const { buffer, timestamp } of A.audioBuffers) {
+    const d = buffer.getChannelData(0), sr = buffer.sampleRate;
+    for (let i = 0; i < d.length; i += 64) {
+      const k = Math.floor((timestamp + i / sr) * 10);
+      if (k >= 0 && k < env.length) env[k] = Math.max(env[k], Math.abs(d[i]));
+    }
+  }
+  quietCache = { key: A.key, env };
+  return env;
+}
+function cutCandidates() {
+  const c = [];
+  const words = A && A.key === fileKey(currentFile) ? A.words : null;
+  if (words && words.length) {
+    for (let i = 0; i + 1 < words.length; i++) {
+      const w = words[i], gap = words[i + 1].start - w.end;
+      const end = SENTENCE_END.test(w.word), comma = /[,;:]["'”’)]*$/.test(w.word);
+      if (gap < 0.15 && !end) continue;
+      c.push({ t: (w.end + words[i + 1].start) / 2, score: (end ? 3 : comma ? 1 : 0) + Math.min(gap, 2) });
+    }
+  }
+  if (A && A.key === fileKey(currentFile)) {
+    if (A.scan) for (const f of A.scan.cuts) if (f > 0) c.push({ t: f / A.scan.fps, score: 1.5 });
+    if (!words || !words.length) {
+      const env = quietEnvelope(), max = Math.max(...env) || 1;
+      for (let k = 2; k < env.length - 2; k++)
+        if (env[k] <= env[k - 1] && env[k] <= env[k + 1]) c.push({ t: k / 10 + 0.05, score: 2 * (1 - env[k] / max) });
+    }
+  }
+  //never cut in the middle of a word
+  return words ? c.filter(p => !words.some(w => w.start < p.t && p.t < w.end)) : c;
+}
+function planClips(D, len) {
+  if (!len) return [{ a: 0, b: D }];
+  const n = Math.max(1, Math.round(D / len));
+  if (n < 2) return [{ a: 0, b: D }];
+  const cands = S.natural ? cutCandidates() : [];
+  const win = Math.min(15, len * 0.25), cuts = [];
+  let prev = 0;
+  for (let k = 1; k < n; k++) {
+    const ideal = k * D / n;
+    let best = ideal, bestScore = -Infinity;
+    for (const p of cands) {
+      const off = Math.abs(p.t - ideal);
+      if (off > win || p.t < prev + len * 0.5 || p.t > D - len * 0.5) continue;
+      const sc = p.score - off / win;
+      if (sc > bestScore) { bestScore = sc; best = p.t; }
+    }
+    cuts.push(best); prev = best;
+  }
+  const edges = [0, ...cuts, D];
+  return edges.slice(0, -1).map((a, i) => ({ a, b: edges[i + 1] }));
+}
+function currentClips() {
+  const D = A && A.key === fileKey(currentFile) ? A.duration : clipDuration;
+  return D ? planClips(D, S.clipLen) : [];
+}
+function renderClipList() {
+  const list = $("clipList");
+  list.innerHTML = "";
+  const clips = currentClips();
+  if (clipDuration || (A && A.duration)) {
+    const D = (A && A.key === fileKey(currentFile)) ? A.duration : clipDuration;
+    $("clipHint").textContent = `This video is ${fmt(D)}. ` + (S.clipLen
+      ? `It'll be cut into ${clips.length} clips of about ${fmt(D / clips.length)}, saved together as one .zip.`
+      : "It'll be rendered as one video.");
+  }
+  if (clips.length > 1) clips.forEach((c, i) => {
+    const row = document.createElement("div"); row.className = "cliprow";
+    const go = document.createElement("button"); go.type = "button"; go.textContent = `Part ${i + 1}`; go.title = "Jump here";
+    go.onclick = () => { showResult(false); video.currentTime = c.a + 0.01; };
+    const span = document.createElement("span"); span.textContent = `${fmt(c.a)} – ${fmt(c.b)}`;
+    const len = document.createElement("b"); len.textContent = fmt(c.b - c.a);
+    row.append(go, span, len); list.appendChild(row);
+  });
+  const analyzed = A && A.key === fileKey(currentFile) && (A.words || A.scan);
+  $("clipNote").textContent = clips.length > 1 && S.natural && !analyzed
+    ? "Cut points get fine-tuned to pauses once the video is processed." : "";
+  $("render").textContent = clips.length > 1 ? `Render ${clips.length} clips` : "Render video";
+}
+
+//zip streams to disk as clips finish (or memory if it can't)
+let FF = null;
+async function openZip(name) {
+  FF = FF || await import(FFLATE);
+  let writable = null;
+  if (window.showSaveFilePicker) {
+    try {
+      const h = await showSaveFilePicker({ suggestedName: name, types: [{ description: "Zip file", accept: { "application/zip": [".zip"] } }] });
+      writable = await h.createWritable();
+    } catch (e) {
+      if (e.name === "AbortError") throw new Error("Cancelled");
+      writable = null;  //no click to go with it, use memory
+    }
+  }
+  const mem = []; let chain = Promise.resolve(), err = null, size = 0;
+  const zip = new FF.Zip((e, chunk) => {
+    if (e) { err = e; return; }
+    size += chunk.length;
+    if (writable) chain = chain.then(() => writable.write(chunk)); else mem.push(chunk);
+  });
+  return {
+    toDisk: !!writable,
+    async add(file, bytes) {
+      const f = new FF.ZipPassThrough(file);
+      zip.add(f); f.push(bytes, true);
+      await chain; if (err) throw err;
+    },
+    async finish() {
+      zip.end(); await chain; if (err) throw err;
+      if (writable) { await writable.close(); return { size, blob: null }; }
+      return { size, blob: new Blob(mem, { type: "application/zip" }) };
+    },
+    async abort() { try { zip.terminate(); } catch (e) {} if (writable) try { await writable.abort(); } catch (e) {} },
+  };
+}
+
 //caption review
 let capsForReview = [];
 const ts = s => `${Math.floor(s / 60)}:${(s % 60).toFixed(1).padStart(4, "0")}`;
@@ -1772,6 +1973,7 @@ function applyEdit(i, text) {
   A.words.splice(first, last - first + 1, ...result);
   renderCapList();
   refreshPreviewCaps();
+  renderClipList();
 }
 $("srt").onclick = () => {
   const c = document.createElement("canvas").getContext("2d");
@@ -1804,23 +2006,71 @@ async function run(fn) {
     updateButtons();
   }
 }
+let zipTarget = null;  //picked while the click still counts
+async function pickZipIfNeeded() {
+  zipTarget = null;
+  const D = A && A.key === fileKey(currentFile) ? A.duration : clipDuration;
+  if (!D || !S.clipLen || planClips(D, S.clipLen).length < 2) return;
+  if (D * (8e6 + 192e3) / 8 > 3.9e9) throw new Error("That's more video than one .zip can hold (about an hour). Try a shorter video.");
+  zipTarget = await openZip(currentFile.name.replace(/\.[^.]+$/, "") + "_clips.zip");
+}
 async function doRender() {
   if (stepState.review?.state === "wait") setStep("review", "done");
+  const clips = S.clipLen ? currentClips() : [];
+  if (clips.length > 1) return renderClips(clips);
   setStatus("Rendering… keep this tab open.");
   const started = performance.now();
   clearResult();
   const res = await renderVideo();
+  res.blob = new Blob([res.bytes], { type: "video/mp4" });
   resultUrl = URL.createObjectURL(res.blob);
   $("result").src = resultUrl;
   $("download").href = resultUrl;
   $("download").download = currentFile.name.replace(/\.[^.]+$/, "") + "_vertical.mp4";
+  $("download").textContent = "Download";
   $("download").hidden = false;
   const secs = Math.round((performance.now() - started) / 1000);
   setStatus(`Done in ${fmt(secs)} · ${res.captions} captions · ${(res.blob.size / 1048576).toFixed(1)} MB. Click Download to save it.`, "ok");
   showResult(true);
 }
+async function renderClips(clips) {
+  const base = currentFile.name.replace(/\.[^.]+$/, "");
+  const zip = zipTarget || await openZip(base + "_clips.zip");
+  zipTarget = null;
+  const started = performance.now(), n = clips.length, pad = String(n).length < 2 ? 2 : String(n).length;
+  clearResult();
+  let firstClip = null, caps = 0;
+  try {
+    for (let i = 0; i < n; i++) {
+      setStatus(`Rendering clip ${i + 1} of ${n}… keep this tab open.`);
+      const res = await renderVideo(clips[i], f => setStep("export", "active", (i + f) / n));
+      caps += res.captions;
+      if (i === 0) firstClip = new Blob([res.bytes], { type: "video/mp4" });  //shown in the preview
+      await zip.add(`${base}_part${String(i + 1).padStart(pad, "0")}.mp4`, res.bytes);
+    }
+    const done = await zip.finish();
+    setStep("export", "done");
+    const secs = Math.round((performance.now() - started) / 1000), mb = (done.size / 1048576).toFixed(1);
+    resultUrl = URL.createObjectURL(firstClip);
+    $("result").src = resultUrl;
+    if (done.blob) {
+      $("download").href = URL.createObjectURL(done.blob);
+      $("download").download = base + "_clips.zip";
+      $("download").textContent = "Download .zip";
+      $("download").hidden = false;
+      setStatus(`Done in ${fmt(secs)} · ${n} clips · ${mb} MB. Click Download .zip to save them.`, "ok");
+    } else {
+      setStatus(`Done in ${fmt(secs)} · ${n} clips · ${mb} MB, saved to your .zip. Showing part 1.`, "ok");
+    }
+    showResult(true);
+  } catch (e) {
+    await zip.abort();
+    throw e;
+  }
+}
 $("process").onclick = () => run(async () => {
   clearResult(); resetSteps();
+  if (!(S.caps && S.review)) await pickZipIfNeeded();
   $("reviewBox").hidden = true;
   setStatus("Working… keep this tab open.");
   await analyze(currentFile);
@@ -1839,7 +2089,7 @@ $("process").onclick = () => run(async () => {
     await doRender();
   }
 });
-$("render").onclick = () => run(doRender);
+$("render").onclick = () => run(async () => { await pickZipIfNeeded(); await doRender(); });
 $("retranscribe").onclick = () => {
   if (!A) return;
   A.words = null; A.wordsKey = null;
