@@ -1,8 +1,8 @@
 # Vericapshi (vertical + captions!) 
 
-turn any video into a vertical 1080×1920 clip with auto captions. Fully browser based.
+Turn any video into a vertical 1080×1920 clip with auto captions, all in your browser!
 
-**use it here:** https://makhana-lily.github.io/vericapshi/
+**Check it out here!**--> https://makhana-lily.github.io/vericapshi/
 
 features:
 - blurred background or full-frame crops
@@ -12,13 +12,13 @@ features:
 - cut long videos into clips (suggests a length), all in one .zip
 - exports an mp4 + .srt
 
-works best in chrome.
+Tested in Chrome.
 
 tools used:
 - [Mediabunny](https://mediabunny.dev) for reading + writing video
-- [fflate](https://github.com/101arrowz/fflate) for the .zip
+- [fflate](https://github.com/101arrowz/fflate) .zip file generation
 - [Transformers.js](https://github.com/huggingface/transformers.js) running Whisper for captions
 - [MediaPipe](https://developers.google.com/mediapipe) for face + person detection
-- fonts: Ranade (Indian Type Foundry, via Fontshare), Titan One (SIL Open Font License)
+- fonts: Ranade, Titan One
 
 by Makhana
