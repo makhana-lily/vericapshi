@@ -193,6 +193,8 @@
   .status { margin: 12px 0 0; min-height: 1.4em; font-weight: 600; }
   .status.err { color: var(--bad); white-space: pre-wrap; }
   .status.ok { color: var(--good); }
+  .bar.waiting div { background: repeating-linear-gradient(-45deg, var(--gold) 0 10px, var(--hint) 10px 20px); background-size: 28px 28px; animation: wait-stripes 1s linear infinite; }
+  @keyframes wait-stripes { to { background-position: 28px 0; } }
 
   /* caption review */
   .review { border-top: 1px solid var(--line); margin-top: 16px; padding-top: 14px; }
@@ -397,6 +399,7 @@
       <div class="notice" id="unsupported" hidden></div>
       <div class="btns" style="margin-top:0">
         <button class="primary" id="process" type="button" disabled>Process video</button>
+        <button class="primary" id="renderTop" type="button" hidden>Render video</button>
         <button id="cancel" type="button" hidden>Cancel</button>
         <a class="button" id="download" hidden>Download</a>
         <button id="toggleResult" type="button" hidden>Back to preview</button>
@@ -1108,6 +1111,7 @@ function load(file) {
   currentFile = file;
   A = null;
   clearResult();
+  setWaiting(false);
   $("reviewBox").hidden = true;
   resetSteps();
   $("fname").textContent = `${file.name} · ${(file.size / 1048576).toFixed(1)} MB`;
@@ -1201,12 +1205,22 @@ $("details").addEventListener("toggle", () => {
 try { $("details").open = localStorage.getItem("verticapi_details") === "1"; } catch (e) {}
 
 function resetSteps() { for (const k in WEIGHTS) { delete stepState[k]; setStep(k, "", null); } }
+//waiting on the user to check captions
+function setWaiting(on) {
+  waitingReview = on;
+  document.querySelector(".bar").classList.toggle("waiting", on);
+  updateButtons();
+}
+let waitingReview = false;
 function updateButtons() {
   $("process").disabled = !currentFile || busy || !!unsupportedReason;
   $("process").textContent = busy ? "Working…" : "Process video";
   $("render").disabled = busy;
   $("retranscribe").disabled = busy;
   $("cancel").hidden = !busy;
+  $("renderTop").hidden = !waitingReview || busy;
+  $("renderTop").textContent = $("render").textContent;
+  $("process").classList.toggle("primary", !(waitingReview && !busy));
   const tab = $("pageTabs").children[processPage];
   if (tab) tab.classList.toggle("busy", busy);
 }
@@ -1304,12 +1318,24 @@ function getWorker() {
   };
   return worker;
 }
-function ask(msg, transfer) {
+function ask(msg, transfer, timeoutMs = 0) {
   return new Promise((resolve, reject) => {
     const id = ++reqId;
-    pending.set(id, { resolve, reject });
+    let timer = null;
+    const done = fn => v => { clearTimeout(timer); fn(v); };
+    pending.set(id, { resolve: done(resolve), reject: done(reject) });
+    if (timeoutMs) timer = setTimeout(() => {  //stuck: kill the worker, the caller retries in safe mode
+      pending.delete(id);
+      resetWorker();
+      reject(new Error("Whisper stopped responding"));
+    }, timeoutMs);
     getWorker().postMessage({ ...msg, id }, transfer || []);
   });
+}
+function resetWorker() {
+  if (worker) { worker.terminate(); worker = null; }
+  for (const p of pending.values()) p.reject(new Error("Whisper was restarted"));
+  pending.clear();
 }
 
 //better precision if the gpu can do it
@@ -1329,7 +1355,8 @@ async function loadWhisper(size, startAt = 0) {
     if (p.status === "progress" && p.total) {
       files[p.file] = { loaded: p.loaded, total: p.total };
       const all = Object.values(files);
-      setStep("model", "active", all.reduce((a, f) => a + f.loaded, 0) / all.reduce((a, f) => a + f.total, 0));
+      const loaded = all.reduce((a, f) => a + f.loaded, 0), total = all.reduce((a, f) => a + f.total, 0);
+      setStep("model", "active", loaded / total);
     }
   };
   const cache = location.protocol.startsWith("http");
@@ -1347,7 +1374,7 @@ async function loadWhisper(size, startAt = 0) {
       checkCancel();
     }
   }
-  throw lastErr;
+  throw lastErr || new Error("Whisper couldn't run on this computer. Try a smaller model.");
 }
 
 //processing
@@ -1795,14 +1822,18 @@ async function transcribe(audio) {
     const voicedShare = voiced / Math.max(1, frames);
     if (voicedShare > 0.02) {
       let res;
-      const once = () => { const chunk = audio.slice(a, b); return ask({ type: "transcribe", audio: chunk, language: S.lang || null }, [chunk.buffer]); };
+      //generous time limit per part: way past normal, so only a real hang trips it
+      const limit = (whisperSetup?.device === "webgpu" ? 180 : 600) * 1000;
+      const once = () => { const chunk = audio.slice(a, b); return ask({ type: "transcribe", audio: chunk, language: S.lang || null }, [chunk.buffer], limit); };
       try {
         res = await once();
       } catch (e) {
-        //gpu hiccup -> retry in safe mode
-        console.warn("Transcription failed, retrying with a fallback setup:", e);
-        setStatus("The graphics card had trouble, so switching to a safer mode…");
-        await loadWhisper(whisperSetup.size, whisperSetup.index + 1);
+        checkCancel();
+        //stuck or crashed: next (safer) setup, or a fresh restart of the same one if it was the last
+        console.warn("Transcription failed, retrying:", e);
+        resetWorker();
+        const next = whisperSetups(whisperSetup.size).length > whisperSetup.index + 1 ? whisperSetup.index + 1 : whisperSetup.index;
+        await loadWhisper(whisperSetup.size, next);
         res = await once();
       }
       let ws = [];
@@ -2133,7 +2164,7 @@ async function doRender() {
   $("download").textContent = "Download";
   $("download").hidden = false;
   const secs = Math.round((performance.now() - started) / 1000);
-  setStatus(`Done in ${fmt(secs)} · ${res.captions} captions · ${(res.blob.size / 1048576).toFixed(1)} MB. Click Download to save it.`, "ok");
+  setStatus(`Done in ${fmt(secs)} · ${res.captions} caption${res.captions === 1 ? "" : "s"} · ${(res.blob.size / 1048576).toFixed(1)} MB. Click Download to save it.`, "ok");
   showResult(true);
 }
 async function renderClips(clips) {
@@ -2174,6 +2205,7 @@ async function renderClips(clips) {
   }
 }
 $("process").onclick = () => run(async () => {
+  setWaiting(false);
   clearResult(); resetSteps();
   if (!(S.caps && S.review)) await pickZipIfNeeded();
   $("reviewBox").hidden = true;
@@ -2181,20 +2213,20 @@ $("process").onclick = () => run(async () => {
   await analyze(currentFile);
   if (S.caps && S.review && A.words) {
     setStep("review", "wait");
+    setWaiting(true);
     showPage(processPage);
     $("reviewBox").hidden = false;
     renderCapList();
     video.currentTime = 0;
-    setStatus(A.words.length
-      ? `${A.reused ? "Reusing your reviewed captions (use Transcribe again for a fresh pass). " : ""}Found ${capsForReview.length} captions. Check them below (play the preview to follow along), then click Render video.`
-      : "No speech was found. You can still render the video without captions.");
+    setStatus(A.words.length ? "" : "No speech found.");
     $("reviewBox").scrollIntoView({ behavior: "smooth", block: "nearest" });
   } else {
     setStep("review", "skip");
     await doRender();
   }
 });
-$("render").onclick = () => run(async () => { await pickZipIfNeeded(); await doRender(); });
+$("render").onclick = () => run(async () => { setWaiting(false); await pickZipIfNeeded(); await doRender(); });
+$("renderTop").onclick = () => $("render").click();
 $("retranscribe").onclick = () => {
   if (!A) return;
   A.words = null; A.wordsKey = null;
