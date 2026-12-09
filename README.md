@@ -1,4 +1,4 @@
-# Vericapshi
+# Vericapshi (vertical + captions!) 
 
 turn any video into a vertical 1080×1920 clip with auto captions. Fully browser based.
 
