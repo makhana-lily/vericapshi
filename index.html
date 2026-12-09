@@ -1567,7 +1567,8 @@ async function scanVideo(M, vTrack, t0, duration, sw, sh, fps) {
   const half = document.createElement("canvas"); half.width = Math.min(dw, dh); half.height = dh;
   const hc = half.getContext("2d");
 
-  const every = Math.max(1, Math.round(fps / 8));
+  const every = Math.max(1, Math.round(fps / 5));  //5 looks a second
+  let noFace = 0;
   const cuts = [0], samples = [], diffs = [];
   let prevHist = null, prevGray = null, lastCut = 0, i = 0, n = 0;
   for await (const fr of videoFrames()) {
@@ -1610,7 +1611,7 @@ async function scanVideo(M, vTrack, t0, duration, sw, sh, fps) {
           addFaces(det.face.detect(half), ox);
         }
       }
-      if (!boxes.length && det.person) {
+      if (!boxes.length && det.person && noFace++ % 2 === 0) {  //body detector is slow, every other miss
         det.person.detect(work).detections.forEach(d => {
           const b = d.boundingBox, score = d.categories?.[0]?.score ?? 0;
           boxes.push({ cx: (b.originX + b.width / 2) / k, w: b.width / k, score, kind: "person" });
@@ -1743,11 +1744,22 @@ async function prepSpeech(buffers, duration) {
   comp.threshold.value = -30; comp.knee.value = 10; comp.ratio.value = 4;
   comp.attack.value = 0.005; comp.release.value = 0.2;
   hp.connect(comp); comp.connect(ac.destination);
+  //one track first (way faster)
+  const sr = buffers.length ? buffers[0].buffer.sampleRate : 16000;
+  const mono = new Float32Array(Math.max(1, Math.ceil(duration * sr)));
   for (const { buffer, timestamp } of buffers) {
     if (timestamp < 0) continue;
-    const src = ac.createBufferSource();
-    src.buffer = buffer; src.connect(hp); src.start(timestamp);
+    const at = Math.round(timestamp * sr), n = Math.min(buffer.length, mono.length - at), chs = buffer.numberOfChannels;
+    if (n <= 0) continue;
+    for (let ch = 0; ch < chs; ch++) {
+      const d = buffer.getChannelData(ch);
+      for (let i = 0; i < n; i++) mono[at + i] += d[i] / chs;
+    }
   }
+  const whole = new AudioBuffer({ length: mono.length, numberOfChannels: 1, sampleRate: sr });
+  whole.copyToChannel(mono, 0);
+  const src = ac.createBufferSource();
+  src.buffer = whole; src.connect(hp); src.start(0);
   const data = (await ac.startRendering()).getChannelData(0);
   let peak = 0;
   for (let i = 0; i < data.length; i++) peak = Math.max(peak, Math.abs(data[i]));
