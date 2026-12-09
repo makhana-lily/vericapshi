@@ -11,7 +11,7 @@ features:
 - variety of starter fonts (or add your own)
 - exports an mp4 + .srt
 
-works best in chrome.
+Tested in Chrome.
 
 tools used:
 - [Mediabunny](https://mediabunny.dev) for reading + writing video
