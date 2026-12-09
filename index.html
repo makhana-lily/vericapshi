@@ -173,6 +173,21 @@
   .steps li.skip { text-decoration: line-through; }
   .steps li.fail::before { background: var(--bad); border-color: var(--bad); }
   @keyframes spin { to { transform: rotate(360deg); } }
+  .details { margin-top: 10px; }
+  .details summary {
+    cursor: pointer; list-style: none; display: inline-flex; align-items: center; gap: 7px;
+    color: var(--muted); font-weight: 700; font-size: .85rem; user-select: none;
+  }
+  .details summary::-webkit-details-marker { display: none; }
+  .details summary::before {
+    content: ""; border-left: 6px solid currentColor; border-top: 4px solid transparent; border-bottom: 4px solid transparent;
+    transition: transform .15s ease;
+  }
+  .details[open] summary::before { transform: rotate(90deg); }
+  .details summary:hover { color: var(--ink); }
+  .stats { display: grid; grid-template-columns: 110px 1fr; gap: 4px 12px; margin: 10px 0 0; font-size: .88rem; }
+  .stats dt { color: var(--muted); font-weight: 600; }
+  .stats dd { margin: 0; font-variant-numeric: tabular-nums; }
   .bar { height: 8px; background: var(--field); border: 1px solid var(--line); border-radius: 99px; overflow: hidden; margin-top: 14px; }
   .bar div { height: 100%; width: 0; background: linear-gradient(90deg, var(--gold), var(--accent)); transition: width .2s; }
   .status { margin: 12px 0 0; min-height: 1.4em; font-weight: 600; }
@@ -387,8 +402,9 @@
         <button id="toggleResult" type="button" hidden>Back to preview</button>
       </div>
       <div class="bar"><div id="barFill"></div></div>
-      <!-- steps hidden, they still drive the bar -->
-      <ul class="steps" id="steps" hidden>
+      <details class="details" id="details">
+        <summary>Details</summary>
+      <ul class="steps" id="steps">
         <li data-step="read">Reading video<span class="pct"></span></li>
         <li data-step="faces">Tracking faces<span class="pct"></span></li>
         <li data-step="model">Loading Whisper model<span class="pct"></span></li>
@@ -396,6 +412,8 @@
         <li data-step="review">Reviewing captions<span class="pct"></span></li>
         <li data-step="export">Rendering 1080×1920 video<span class="pct"></span></li>
       </ul>
+        <dl class="stats" id="stats"></dl>
+      </details>
       <p class="status" id="status"></p>
 
       <div class="review" id="reviewBox" hidden>
@@ -515,6 +533,7 @@ function visibleRegion(sw, sh) {
   return { vw: Math.min(sw, W / s), vh: Math.min(sh, H / s) };
 }
 const visibleWidth = (sw, sh) => visibleRegion(sw, sh).vw;
+const gpuBlur = "filter" in CanvasRenderingContext2D.prototype;
 function makeRenderer(c) {
   const small = document.createElement("canvas");
   small.width = W / 8; small.height = H / 8;
@@ -531,6 +550,15 @@ function makeRenderer(c) {
     const vw = Math.min(sw, W / s), vh = Math.min(sh, H / s);
     const fw = vw * s, fh = vh * s;
     if (fw < W - 1 || fh < H - 1) {
+      const r = Math.round(S.blur / 8);
+      if (gpuBlur) {  //blur on the gpu, drawn a bit oversized so the edges don't fade out
+        const k = Math.max((W / 8 + 6 * r) / sw, (H / 8 + 6 * r) / sh), dw = sw * k, dh = sh * k;
+        sc.filter = `blur(${r}px) brightness(0.8)`;
+        sc.drawImage(source, (W / 8 - dw) / 2, (H / 8 - dh) / 2, dw, dh);
+        sc.filter = "none";
+        c.imageSmoothingQuality = "high";
+        c.drawImage(small, 0, 0, W, H);
+      } else {
       const k = Math.max(W / 8 / sw, H / 8 / sh), dw = sw * k, dh = sh * k;
       sc.drawImage(source, (W / 8 - dw) / 2, (H / 8 - dh) / 2, dw, dh);
       const img = sc.getImageData(0, 0, small.width, small.height);
@@ -541,6 +569,7 @@ function makeRenderer(c) {
       sc.putImageData(img, 0, 0);
       c.imageSmoothingQuality = "high";
       c.drawImage(small, 0, 0, W, H);
+      }
     }
     const x0 = Math.min(Math.max(cx - vw / 2, 0), sw - vw), y0 = Math.min(Math.max(cy - vh / 2, 0), sh - vh);
     c.drawImage(source, x0, y0, vw, vh, (W - fw) / 2, (H - fh) / 2, fw, fh);
@@ -845,8 +874,16 @@ function refreshPreviewCaps() {
   }
 }
 let lastRow = -1;
+let liveCanvas = null, liveAt = 0;
 function render() {
   if (phone.classList.contains("result")) return;
+  if (busy) {  //keep the main thread free; peek at the render twice a second
+    if (liveCanvas && performance.now() - liveAt > 500) {
+      liveAt = performance.now(); ctx.drawImage(liveCanvas, 0, 0);
+      $("badge").textContent = "Rendering · live view";
+    }
+    return;
+  }
   const src = hasVideo && video.videoWidth ? video : demo;
   const sw = src.videoWidth || src.width, sh = src.videoHeight || src.height;
   const real = A && A.key === fileKey(currentFile) && A.words;
@@ -1108,12 +1145,19 @@ function setStatus(msg, kind) {
 }
 const WEIGHTS = { read: .05, faces: .1, model: .1, transcribe: .3, review: 0, export: .45 };
 const stepState = {};
+const stepTimes = {};
 function setStep(name, state, frac) {
   stepState[name] = { state, frac };
+  const tm = stepTimes[name] = stepTimes[name] || {};
+  if (state === "active" && !tm.s) tm.s = performance.now();
+  if ((state === "done" || state === "fail") && tm.s && !tm.e) tm.e = performance.now();
+  if (!state) { delete tm.s; delete tm.e; }
   const li = $("steps").querySelector(`[data-step="${name}"]`);
   li.className = state || "";
   li.querySelector(".pct").textContent =
-    state === "active" && frac != null ? Math.round(frac * 100) + "%" : "";
+    state === "active" ? (frac != null ? Math.round(frac * 100) + "%" : "") :
+    state === "done" && tm.s && tm.e ? secs((tm.e - tm.s) / 1000) :
+    state === "skip" ? "skipped" : "";
   let total = 0;
   for (const k in WEIGHTS) {
     const s = stepState[k];
@@ -1123,6 +1167,39 @@ function setStep(name, state, frac) {
   }
   $("barFill").style.width = Math.min(100, total * 100) + "%";
 }
+const secs = x => x < 60 ? `${x < 10 ? x.toFixed(1) : Math.round(x)}s` : fmt(x);
+const R = { runStart: 0 };  //render stats
+function updateStats() {
+  const rows = [];
+  if (R.runStart) rows.push(["Elapsed", fmt((performance.now() - R.runStart) / 1000)]);
+  const mine = A && A.key === fileKey(currentFile);
+  if (mine) rows.push(["Video", `${A.sw}×${A.sh} · ${A.fps.toFixed(2)} fps · ${fmt(A.duration)}`]);
+  if (mine) rows.push(["Framing", !S.auto ? (S.layout === "fill" ? "your focus area" : "your anchor point")
+    : A.scan ? `following faces · ${A.scan.cuts.length} shot${A.scan.cuts.length > 1 ? "s" : ""}, someone found in ${Math.round(100 * A.scan.found / Math.max(1, A.scan.samples.length))}% of samples`
+    : "following faces"]);
+  if (S.caps) {
+    const m = MODELS.find(x => x.id === (whisperSetup?.size || S.model));
+    const where = whisperSetup ? (whisperSetup.device === "webgpu" ? `graphics card${whisperSetup.dtype?.decoder_model_merged === "fp16" ? ", higher precision" : ""}` : "CPU") : "";
+    rows.push(["Captions", `${m ? m.label : S.model}${where ? " on " + where : ""}${mine && A.words ? ` · ${A.words.length} words` : ""}`]);
+  } else rows.push(["Captions", "off"]);
+  if (R.frames) {
+    const t = (performance.now() - R.start) / 1000, speed = R.media / Math.max(t, 0.001);
+    rows.push(["Rendering", `${R.clips > 1 ? `clip ${R.clip} of ${R.clips} · ` : ""}${R.frames} frames · ${Math.round(R.frames / t)} fps (${speed.toFixed(1)}× real time)`]);
+    if (busy && R.total > R.media) rows.push(["Time left", `about ${fmt((R.total - R.media) / speed)}`]);
+  }
+  $("stats").innerHTML = "";
+  for (const [k, v] of rows) {
+    const dt = document.createElement("dt"), dd = document.createElement("dd");
+    dt.textContent = k; dd.textContent = v; $("stats").append(dt, dd);
+  }
+}
+setInterval(() => { if (busy && $("details").open) updateStats(); }, 500);
+$("details").addEventListener("toggle", () => {
+  updateStats();
+  try { localStorage.setItem("verticapi_details", $("details").open ? "1" : ""); } catch (e) {}
+});
+try { $("details").open = localStorage.getItem("verticapi_details") === "1"; } catch (e) {}
+
 function resetSteps() { for (const k in WEIGHTS) { delete stepState[k]; setStep(k, "", null); } }
 function updateButtons() {
   $("process").disabled = !currentFile || busy || !!unsupportedReason;
@@ -1161,18 +1238,16 @@ async function getDetectors() {
   try {
     const { FilesetResolver, FaceDetector, ObjectDetector } = await import(MEDIAPIPE);
     const fileset = await FilesetResolver.forVisionTasks(MEDIAPIPE_WASM);
-    try {
-      detectors.face = await FaceDetector.createFromOptions(fileset, {
-        baseOptions: { modelAssetPath: FACE_MODEL, delegate: "CPU" },
-        runningMode: "IMAGE", minDetectionConfidence: 0.5,
-      });
-    } catch (e) { console.warn("Face detector unavailable:", e); }
-    try {
-      detectors.person = await ObjectDetector.createFromOptions(fileset, {
-        baseOptions: { modelAssetPath: PERSON_MODEL, delegate: "CPU" },
-        runningMode: "IMAGE", scoreThreshold: 0.4, maxResults: 5, categoryAllowlist: ["person"],
-      });
-    } catch (e) { console.warn("Person detector unavailable:", e); }
+    //gpu first, cpu if that fails
+    const make = async (Kind, opts) => {
+      for (const delegate of ["GPU", "CPU"]) {
+        try { return await Kind.createFromOptions(fileset, { ...opts, baseOptions: { ...opts.baseOptions, delegate } }); }
+        catch (e) { console.warn(`${delegate} detector failed:`, e); }
+      }
+      return null;
+    };
+    detectors.face = await make(FaceDetector, { baseOptions: { modelAssetPath: FACE_MODEL }, runningMode: "IMAGE", minDetectionConfidence: 0.5 });
+    detectors.person = await make(ObjectDetector, { baseOptions: { modelAssetPath: PERSON_MODEL }, runningMode: "IMAGE", scoreThreshold: 0.4, maxResults: 5, categoryAllowlist: ["person"] });
   } catch (e) {
     console.warn("Detectors unavailable:", e);
   }
@@ -1305,27 +1380,30 @@ async function analyze(file) {
           audioBuffers, scan: null, paths: null, words: null, wordsKey: null };
   }
   setStep("read", "done");
-  await ensureFaces();
-  checkCancel();
-
-  if (S.caps && A.audioBuffers.length) {
-    const wk = `${S.model}|${S.lang}`;
-    if (A.words && A.wordsKey === wk) {
-      setStep("model", "skip"); setStep("transcribe", "done");
-      A.reused = true;
+  //faces and captions don't need each other, so run them together
+  const faces = ensureFaces();
+  const captions = (async () => {
+    if (S.caps && A.audioBuffers.length) {
+      const wk = `${S.model}|${S.lang}`;
+      if (A.words && A.wordsKey === wk) {
+        setStep("model", "skip"); setStep("transcribe", "done");
+        A.reused = true;
+      } else {
+        setStep("model", "active", 0);
+        await loadWhisper(S.model);
+        setStep("model", "done");
+        checkCancel();
+        A.words = await transcribe(await prepSpeech(A.audioBuffers, A.duration));
+        A.wordsKey = wk;
+        A.reused = false;
+        setStep("transcribe", "done");
+      }
     } else {
-      setStep("model", "active", 0);
-      await loadWhisper(S.model);
-      setStep("model", "done");
-      checkCancel();
-      A.words = await transcribe(await prepSpeech(A.audioBuffers, A.duration));
-      A.wordsKey = wk;
-      A.reused = false;
-      setStep("transcribe", "done");
+      setStep("model", "skip"); setStep("transcribe", "skip");
     }
-  } else {
-    setStep("model", "skip"); setStep("transcribe", "skip");
-  }
+  })();
+  const res = await Promise.allSettled([faces, captions]);
+  for (const r of res) if (r.status === "rejected") { cancelled = true; throw r.reason; }
   refreshPreviewCaps();
   if (!clipDuration) setupClips(A.duration, true); else { clipDuration = A.duration; renderClipList(); }
 }
@@ -1358,6 +1436,10 @@ async function renderVideo(range = null, onProgress = null) {
   canvas.width = W; canvas.height = H;
   const c = canvas.getContext("2d");
   const draw = makeRenderer(c);
+  liveCanvas = canvas;
+  if (!R.start) R.start = performance.now();
+  R.mediaBefore = R.media || 0;
+  if (!R.clips) { R.clips = 1; R.clip = 1; R.total = duration; }
   //only this clip's words, moved to start at 0
   const words = !A.words ? null : !range ? A.words : A.words.filter(w => w.start >= a && w.start < b)
     .map(w => ({ word: w.word, start: w.start - a, end: Math.min(w.end, b) - a }));
@@ -1383,8 +1465,7 @@ async function renderVideo(range = null, onProgress = null) {
   await output.start();
 
   const videoLoop = (async () => {
-    const sink = new M.CanvasSink(vTrack, { poolSize: 2 });
-    for await (const { canvas: frame, timestamp, duration: d } of sink.canvases(t0 + a, t0 + b)) {
+    for await (const { image: frame, timestamp, duration: d } of videoFrames(t0 + a, t0 + b)) {
       checkCancel();
       let t = timestamp - t0 - a, dur = d;
       if (t < 0) { dur += t; t = 0; }  //frame that started before the cut
@@ -1393,6 +1474,7 @@ async function renderVideo(range = null, onProgress = null) {
       const j = captionIndexAt(caps, t);
       if (j >= 0) drawCaption(c, caps[j], t);
       await vSource.add(t, Math.min(dur, duration - t));
+      R.frames++; R.media = R.mediaBefore + t + dur;
       progress(Math.min(1, t / duration));
     }
     vSource.close();
@@ -1411,6 +1493,23 @@ async function renderVideo(range = null, onProgress = null) {
   }
   if (!onProgress) setStep("export", "done");
   return { bytes: new Uint8Array(output.target.buffer), captions: caps.length };
+}
+
+//frames straight from the decoder when we can (skips a copy)
+async function* videoFrames(start, end) {
+  const { M, vTrack } = A;
+  if (A.direct === undefined) {
+    A.direct = (await vTrack.getRotation()) === 0 && !(vTrack.getFlip && await vTrack.getFlip());
+  }
+  if (A.direct) {
+    for await (const smp of new M.VideoSampleSink(vTrack).samples(start, end)) {
+      try { yield { image: smp.toCanvasImageSource(), timestamp: smp.timestamp, duration: smp.duration }; }
+      finally { smp.close(); }
+    }
+  } else {
+    for await (const f of new M.CanvasSink(vTrack, { poolSize: 2 }).canvases(start, end))
+      yield { image: f.canvas, timestamp: f.timestamp, duration: f.duration };
+  }
 }
 
 //audio for a clip, trimmed exact
@@ -1434,7 +1533,6 @@ function audioRange(buffers, a, b) {
 async function scanVideo(M, vTrack, t0, duration, sw, sh, fps) {
   const det = await getDetectors();
   const dw = 640, dh = Math.round(dw * sh / sw), k = dw / sw;
-  const sink = new M.CanvasSink(vTrack, { width: dw, height: dh, fit: "fill", poolSize: 2 });
   const tiny = document.createElement("canvas"); tiny.width = 64; tiny.height = 36;
   const tc = tiny.getContext("2d", { willReadFrequently: true });
   const work = document.createElement("canvas"); work.width = dw; work.height = dh;
@@ -1445,13 +1543,13 @@ async function scanVideo(M, vTrack, t0, duration, sw, sh, fps) {
   const every = Math.max(1, Math.round(fps / 8));
   const cuts = [0], samples = [], diffs = [];
   let prevHist = null, prevGray = null, lastCut = 0, i = 0, n = 0;
-  for await (const fr of sink.canvases()) {
+  for await (const fr of videoFrames()) {
     checkCancel();
     const f = Math.round((fr.timestamp - t0) * fps);
     n = Math.max(n, f + 1);
 
     //cut check
-    tc.drawImage(fr.canvas, 0, 0, 64, 36);
+    tc.drawImage(fr.image, 0, 0, 64, 36);
     const px = tc.getImageData(0, 0, 64, 36).data, hist = new Float32Array(64), gray = new Float32Array(64 * 36);
     for (let j = 0, q = 0; j < px.length; j += 4, q++) {
       hist[(px[j] >> 6) * 16 + (px[j + 1] >> 6) * 4 + (px[j + 2] >> 6)]++;
@@ -1472,7 +1570,7 @@ async function scanVideo(M, vTrack, t0, duration, sw, sh, fps) {
     prevHist = hist; prevGray = gray;
 
     if (det.face && i % every === 0) {
-      wc.drawImage(fr.canvas, 0, 0);
+      wc.drawImage(fr.image, 0, 0, dw, dh);
       const boxes = [];
       const addFaces = (res, ox) => res.detections.forEach(d => {
         const b = d.boundingBox, score = d.categories?.[0]?.score ?? 1;
@@ -1497,7 +1595,7 @@ async function scanVideo(M, vTrack, t0, duration, sw, sh, fps) {
     setStep("faces", "active", Math.min(1, (fr.timestamp - t0) / duration));
   }
   if (!det.face) setStatus("Face detector couldn't load, so the crop stays centered.", "");
-  return { cuts, samples, n: Math.max(n, Math.ceil(duration * fps)), fps };
+  return { cuts, samples, found: samples.filter(x => x.boxes.length).length, n: Math.max(n, Math.ceil(duration * fps)), fps };
 }
 
 function gaussSmooth(arr, sigma) {
@@ -1993,6 +2091,8 @@ $("srt").onclick = () => {
 //buttons
 async function run(fn) {
   busy = true; cancelled = false;
+  Object.assign(R, { runStart: performance.now(), start: 0, frames: 0, media: 0, mediaBefore: 0, clips: 0, clip: 0, total: 0 });
+  video.pause();
   updateButtons();
   try { await fn(); }
   catch (e) {
@@ -2003,7 +2103,10 @@ async function run(fn) {
     setStatus(msg, e.message === "Cancelled" ? "" : "err");
   } finally {
     busy = false;
+    liveCanvas = null;
+    if (!phone.classList.contains("result")) refreshPreviewCaps();
     updateButtons();
+    updateStats();
   }
 }
 let zipTarget = null;  //picked while the click still counts
@@ -2041,7 +2144,9 @@ async function renderClips(clips) {
   clearResult();
   let firstClip = null, caps = 0;
   try {
+    R.clips = n; R.total = clips.reduce((t, c) => t + c.b - c.a, 0);
     for (let i = 0; i < n; i++) {
+      R.clip = i + 1;
       setStatus(`Rendering clip ${i + 1} of ${n}… keep this tab open.`);
       const res = await renderVideo(clips[i], f => setStep("export", "active", (i + f) / n));
       caps += res.captions;
