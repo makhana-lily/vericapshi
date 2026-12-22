@@ -2,6 +2,8 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<!-- the only places this page can load from or talk to -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' blob: https://cdn.jsdelivr.net/npm/mediabunny@1.66.5/ https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.8.1/ https://cdn.jsdelivr.net/npm/fflate@0.8.4/; worker-src 'self' blob:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: blob: https://fonts.gstatic.com; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' data: blob: https://huggingface.co https://*.huggingface.co https://hf.co https://*.hf.co https://cdn.jsdelivr.net/npm/mediabunny@1.66.5/ https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.8.1/ https://cdn.jsdelivr.net/npm/fflate@0.8.4/; object-src 'none'; base-uri 'none'; form-action 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#15140f">
 <title>Vericapshi</title>
@@ -278,7 +280,6 @@
         </div>
         <output id="anchorOut"></output>
       </div>
-      <label class="check"><input type="checkbox" id="auto"> Follow faces automatically</label>
       <p class="hint" id="focusHint"></p>
     </div>
 
@@ -389,7 +390,7 @@
       </div>
       <p class="hint" id="clipHint">Open a video to get a suggestion.</p>
       <label class="check"><input type="checkbox" id="natural"> Cut at natural pauses</label>
-      <p class="hint">Moves each cut up to 15 seconds to the end of a sentence, a pause or a scene change, so clips don't stop mid-word.</p>
+      <p class="hint">Moves each cut up to 15 seconds to the end of a sentence or a pause, so clips don't stop mid-word.</p>
       <div class="caplist" id="clipList"></div>
       <p class="hint" id="clipNote"></p>
     </div>
@@ -409,7 +410,6 @@
         <summary>Details</summary>
       <ul class="steps" id="steps">
         <li data-step="read">Reading video<span class="pct"></span></li>
-        <li data-step="faces">Tracking faces<span class="pct"></span></li>
         <li data-step="model">Loading Whisper model<span class="pct"></span></li>
         <li data-step="transcribe">Transcribing audio<span class="pct"></span></li>
         <li data-step="review">Reviewing captions<span class="pct"></span></li>
@@ -418,6 +418,7 @@
         <dl class="stats" id="stats"></dl>
       </details>
       <p class="status" id="status"></p>
+      <p class="hint">Your video stays in this browser. The caption model downloads from Hugging Face, and some caption fonts come from Google Fonts.</p>
 
       <div class="review" id="reviewBox" hidden>
         <h2 style="margin-bottom:6px">Review captions</h2>
@@ -435,14 +436,14 @@
 </main>
 
 <script type="module">
-//libs
-const MEDIABUNNY = "https://cdn.jsdelivr.net/npm/mediabunny@1.66.5/dist/bundles/mediabunny.min.mjs";
-const MEDIAPIPE = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.3.0/vision_bundle.mjs";
-const MEDIAPIPE_WASM = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.3.0/wasm";
-const FACE_MODEL = "https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite";
-const PERSON_MODEL = "https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/float16/1/efficientdet_lite0.tflite";
-const TRANSFORMERS = "https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.8.1";
-const FFLATE = "https://cdn.jsdelivr.net/npm/fflate@0.8.4/esm/browser.js";
+//libs, kept in lib/ so nobody else can swap them out
+//opened by double click? browsers block lib/ there, so grab the same versions online
+const fromDisk = location.protocol === "file:";
+const lib = (mine, online) => fromDisk ? "https://cdn.jsdelivr.net/npm/" + online : new URL("lib/" + mine, location.href).href;
+const MEDIABUNNY = lib("mediabunny/mediabunny.min.mjs", "mediabunny@1.66.5/dist/bundles/mediabunny.min.mjs");
+const TRANSFORMERS = lib("transformers/transformers.min.js", "@huggingface/transformers@3.8.1/dist/transformers.min.js");
+const TRANSFORMERS_WASM = lib("transformers/", "@huggingface/transformers@3.8.1/dist/");
+const FFLATE = lib("fflate/fflate.js", "fflate@0.8.4/esm/browser.js");
 
 //fonts: name, weight, google font?
 const FONTS = [
@@ -464,7 +465,7 @@ const MODELS = [
 //setup
 const W = 1080, H = 1920;
 const DEFAULTS = {
-  layout: "blur", zoom: 1.25, blur: 28, ax: 0.5, ay: 0.5, fillPos: 0.5, auto: true,
+  layout: "blur", zoom: 1.25, blur: 28, ax: 0.5, ay: 0.5, fillPos: 0.5,
   caps: true, review: true, grouping: "sentence", lang: "en", model: "",
   clipLen: 0, natural: true,
   ypos: 0.33, width: 0.92, lines: 2,
@@ -535,7 +536,6 @@ function visibleRegion(sw, sh) {
   const s = Math.min(W / sw, H / sh) * S.zoom;
   return { vw: Math.min(sw, W / s), vh: Math.min(sh, H / s) };
 }
-const visibleWidth = (sw, sh) => visibleRegion(sw, sh).vw;
 const gpuBlur = "filter" in CanvasRenderingContext2D.prototype;
 function makeRenderer(c) {
   const small = document.createElement("canvas");
@@ -891,11 +891,7 @@ function render() {
   const sw = src.videoWidth || src.width, sh = src.videoHeight || src.height;
   const real = A && A.key === fileKey(currentFile) && A.words;
   if (placing) { drawPlacement(src, sw, sh); updateTime(); return; }
-  const vw = visibleWidth(sw, sh);
-  const cam = hasVideo && S.auto && A && A.key === fileKey(currentFile) && A.scan ? cameraFor(vw) : null;
-  const man = manualCenter(sw, sh);
-  const cx = cam ? cam(video.currentTime) : man.cx;
-  const cy = cam ? sh / 2 : man.cy;
+  const { cx, cy } = cropCenter(sw, sh);
   drawPreview(src, sw, sh, cx, cy);
   if (S.caps && S.previewCaps && previewCaps.length) {
     const t = real ? video.currentTime : (hasVideo ? video.currentTime : performance.now() / 1000) % previewLen;
@@ -912,8 +908,8 @@ function updateTime() {
 }
 function loop() { render(); requestAnimationFrame(loop); }
 
-//crop center when not following faces
-function manualCenter(sw, sh) {
+//crop center
+function cropCenter(sw, sh) {
   if (S.layout === "fill") {
     const { vw, vh } = visibleRegion(sw, sh);
     return { cx: vw / 2 + (sw - vw) * S.fillPos, cy: vh / 2 + (sh - vh) * S.fillPos };
@@ -949,7 +945,7 @@ function drawPlacement(src, sw, sh) {
 }
 function setPlacing(on) {
   placing = on;
-  if (on) { showResult(false); S.auto = false; }
+  if (on) showResult(false);
   phone.classList.toggle("placing", on);
   $("anchorBtn").textContent = on ? "Done" : "Select anchor point";
   $("anchorBtn").classList.toggle("primary", on);
@@ -981,7 +977,7 @@ const fmts = {
   size: v => v + " px", ypos: v => Math.round(v * 100) + "%", width: v => Math.round(v * 100) + "%",
   lines: v => v, outline: v => v + " px",
 };
-const checks = ["auto", "caps", "review", "shadow", "upper", "highlight"];
+const checks = ["caps", "review", "shadow", "upper", "highlight"];
 const colors = ["color", "outlineColor", "hlColor"];
 let gpu = { ok: false, f16: false };
 
@@ -1035,13 +1031,10 @@ async function sync() {
   const reg = visibleRegion(src.videoWidth || src.width, src.videoHeight || src.height);
   const cropsNothing = reg.vw >= (src.videoWidth || src.width) - 1 && reg.vh >= (src.videoHeight || src.height) - 1;
   $("focusHint").textContent = S.layout === "fill"
-    ? (S.auto ? "Faces are followed automatically. Moving the focus slider turns this off and keeps that part of the video in frame instead."
-              : "Slide to choose which part of the video stays in frame.")
-    : S.auto
-      ? "Faces are followed automatically. Selecting an anchor point turns this off and centers the crop on your point instead."
-      : cropsNothing
-        ? "Nothing is cropped at this zoom. Zoom in (or use Full-frame crop) and the crop centers on your anchor point."
-        : "The crop stays centered on your anchor point for the whole video.";
+    ? "Slide to choose which part of the video stays in frame."
+    : cropsNothing
+      ? "Nothing is cropped at this zoom. Zoom in (or use Full-frame crop) and the crop centers on your anchor point."
+      : "The crop stays centered on your anchor point for the whole video.";
   $("lang").value = S.lang;
   $("grouping").value = S.grouping;
   $("natural").checked = S.natural;
@@ -1067,7 +1060,6 @@ async function sync() {
 }
 for (const k in fmts) $(k).addEventListener("input", e => {
   S[k] = parseFloat(e.target.value);
-  if (k === "fillPos") S.auto = false;
   sync();
 });
 for (const k of checks) $(k).addEventListener("change", e => { S[k] = e.target.checked; sync(); });
@@ -1147,7 +1139,7 @@ function setStatus(msg, kind) {
   $("status").textContent = msg || "";
   $("status").className = "status" + (kind ? " " + kind : "");
 }
-const WEIGHTS = { read: .05, faces: .1, model: .1, transcribe: .3, review: 0, export: .45 };
+const WEIGHTS = { read: .05, model: .1, transcribe: .35, review: 0, export: .5 };
 const stepState = {};
 const stepTimes = {};
 function setStep(name, state, frac) {
@@ -1178,9 +1170,7 @@ function updateStats() {
   if (R.runStart) rows.push(["Elapsed", fmt((performance.now() - R.runStart) / 1000)]);
   const mine = A && A.key === fileKey(currentFile);
   if (mine) rows.push(["Video", `${A.sw}×${A.sh} · ${A.fps.toFixed(2)} fps · ${fmt(A.duration)}`]);
-  if (mine) rows.push(["Framing", !S.auto ? (S.layout === "fill" ? "your focus area" : "your anchor point")
-    : A.scan ? `following faces · ${A.scan.cuts.length} shot${A.scan.cuts.length > 1 ? "s" : ""}, someone found in ${Math.round(100 * A.scan.found / Math.max(1, A.scan.samples.length))}% of samples`
-    : "following faces"]);
+  if (mine) rows.push(["Framing", S.layout === "fill" ? "your focus area" : "your anchor point"]);
   if (S.caps) {
     const m = MODELS.find(x => x.id === (whisperSetup?.size || S.model));
     const where = whisperSetup ? (whisperSetup.device === "webgpu" ? `graphics card${whisperSetup.dtype?.decoder_model_merged === "fp16" ? ", higher precision" : ""}` : "CPU") : "";
@@ -1244,29 +1234,8 @@ function showResult(on) {
 $("toggleResult").onclick = () => showResult(!phone.classList.contains("result"));
 
 //load libs once
-let MB = null, detectors = null;
+let MB = null;
 async function getMediabunny() { return MB || (MB = await import(MEDIABUNNY)); }
-async function getDetectors() {
-  if (detectors) return detectors;
-  detectors = { face: null, person: null };
-  try {
-    const { FilesetResolver, FaceDetector, ObjectDetector } = await import(MEDIAPIPE);
-    const fileset = await FilesetResolver.forVisionTasks(MEDIAPIPE_WASM);
-    //gpu first, cpu if that fails
-    const make = async (Kind, opts) => {
-      for (const delegate of ["GPU", "CPU"]) {
-        try { return await Kind.createFromOptions(fileset, { ...opts, baseOptions: { ...opts.baseOptions, delegate } }); }
-        catch (e) { console.warn(`${delegate} detector failed:`, e); }
-      }
-      return null;
-    };
-    detectors.face = await make(FaceDetector, { baseOptions: { modelAssetPath: FACE_MODEL }, runningMode: "IMAGE", minDetectionConfidence: 0.5 });
-    detectors.person = await make(ObjectDetector, { baseOptions: { modelAssetPath: PERSON_MODEL }, runningMode: "IMAGE", scoreThreshold: 0.4, maxResults: 5, categoryAllowlist: ["person"] });
-  } catch (e) {
-    console.warn("Detectors unavailable:", e);
-  }
-  return detectors;
-}
 
 //whisper runs in a worker so the page doesn't freeze
 const WORKER_SRC = `
@@ -1274,7 +1243,7 @@ let lib = null, pipe = null, key = null;
 self.onmessage = async (e) => {
   const m = e.data;
   try {
-    if (!lib) { lib = await import("${TRANSFORMERS}"); lib.env.allowLocalModels = false; }
+    if (!lib) { lib = await import("${TRANSFORMERS}"); lib.env.allowLocalModels = false; lib.env.backends.onnx.wasm.wasmPaths = "${TRANSFORMERS_WASM}"; }
     if (m.type === "load") {
       lib.env.useBrowserCache = m.cache;
       const id = "onnx-community/whisper-" + m.size + "_timestamped";
@@ -1404,45 +1373,29 @@ async function analyze(file) {
       }
     }
     A = { key, M, input, vTrack, t0, duration, fps, sw: vTrack.displayWidth, sh: vTrack.displayHeight,
-          audioBuffers, scan: null, paths: null, words: null, wordsKey: null };
+          audioBuffers, words: null, wordsKey: null };
   }
   setStep("read", "done");
-  //faces and captions don't need each other, so run them together
-  const faces = ensureFaces();
-  const captions = (async () => {
-    if (S.caps && A.audioBuffers.length) {
-      const wk = `${S.model}|${S.lang}`;
-      if (A.words && A.wordsKey === wk) {
-        setStep("model", "skip"); setStep("transcribe", "done");
-        A.reused = true;
-      } else {
-        setStep("model", "active", 0);
-        await loadWhisper(S.model);
-        setStep("model", "done");
-        checkCancel();
-        A.words = await transcribe(await prepSpeech(A.audioBuffers, A.duration));
-        A.wordsKey = wk;
-        A.reused = false;
-        setStep("transcribe", "done");
-      }
+  if (S.caps && A.audioBuffers.length) {
+    const wk = `${S.model}|${S.lang}`;
+    if (A.words && A.wordsKey === wk) {
+      setStep("model", "skip"); setStep("transcribe", "done");
+      A.reused = true;
     } else {
-      setStep("model", "skip"); setStep("transcribe", "skip");
+      setStep("model", "active", 0);
+      await loadWhisper(S.model);
+      setStep("model", "done");
+      checkCancel();
+      A.words = await transcribe(await prepSpeech(A.audioBuffers, A.duration));
+      A.wordsKey = wk;
+      A.reused = false;
+      setStep("transcribe", "done");
     }
-  })();
-  const res = await Promise.allSettled([faces, captions]);
-  for (const r of res) if (r.status === "rejected") { cancelled = true; throw r.reason; }
+  } else {
+    setStep("model", "skip"); setStep("transcribe", "skip");
+  }
   refreshPreviewCaps();
   if (!clipDuration) setupClips(A.duration, true); else { clipDuration = A.duration; renderClipList(); }
-}
-
-async function ensureFaces() {
-  if (A.vTrack && S.auto && !A.scan && visibleWidth(A.sw, A.sh) < A.sw - 1) {
-    setStep("faces", "active", 0);
-    A.scan = await scanVideo(A.M, A.vTrack, A.t0, A.duration, A.sw, A.sh, A.fps);
-    setStep("faces", "done");
-  } else if (!stepState.faces || stepState.faces.state !== "done") {
-    setStep("faces", A.scan ? "done" : "skip");
-  }
 }
 
 async function renderVideo(range = null, onProgress = null) {
@@ -1451,12 +1404,7 @@ async function renderVideo(range = null, onProgress = null) {
   const audioBuffers = range ? audioRange(A.audioBuffers, a, b) : A.audioBuffers.map(x => x.buffer);
   const progress = onProgress || (f => setStep("export", "active", f));
   await ensureFont();
-  await ensureFaces();
-  const vw = visibleWidth(sw, sh);
-  const useFaces = S.auto && A.scan && vw < sw - 1;
-  const man = manualCenter(sw, sh);
-  const xAt = useFaces ? cameraFor(vw) : () => man.cx;
-  const cy = useFaces ? sh / 2 : man.cy;
+  const { cx, cy } = cropCenter(sw, sh);
 
   progress(0);
   const canvas = document.createElement("canvas");
@@ -1497,7 +1445,7 @@ async function renderVideo(range = null, onProgress = null) {
       let t = timestamp - t0 - a, dur = d;
       if (t < 0) { dur += t; t = 0; }  //frame that started before the cut
       if (dur <= 0 || t >= duration) continue;
-      draw(frame, sw, sh, xAt(t + a), cy);
+      draw(frame, sw, sh, cx, cy);
       const j = captionIndexAt(caps, t);
       if (j >= 0) drawCaption(c, caps[j], t);
       await vSource.add(t, Math.min(dur, duration - t));
@@ -1554,185 +1502,6 @@ function audioRange(buffers, a, b) {
     out.push(part);
   }
   return out;
-}
-
-//face tracking: scan for cuts + faces, then plan the crop per shot
-async function scanVideo(M, vTrack, t0, duration, sw, sh, fps) {
-  const det = await getDetectors();
-  const dw = 640, dh = Math.round(dw * sh / sw), k = dw / sw;
-  const tiny = document.createElement("canvas"); tiny.width = 64; tiny.height = 36;
-  const tc = tiny.getContext("2d", { willReadFrequently: true });
-  const work = document.createElement("canvas"); work.width = dw; work.height = dh;
-  const wc = work.getContext("2d");
-  const half = document.createElement("canvas"); half.width = Math.min(dw, dh); half.height = dh;
-  const hc = half.getContext("2d");
-
-  const every = Math.max(1, Math.round(fps / 5));  //5 looks a second
-  let noFace = 0;
-  const cuts = [0], samples = [], diffs = [];
-  let prevHist = null, prevGray = null, lastCut = 0, i = 0, n = 0;
-  for await (const fr of videoFrames()) {
-    checkCancel();
-    const f = Math.round((fr.timestamp - t0) * fps);
-    n = Math.max(n, f + 1);
-
-    //cut check
-    tc.drawImage(fr.image, 0, 0, 64, 36);
-    const px = tc.getImageData(0, 0, 64, 36).data, hist = new Float32Array(64), gray = new Float32Array(64 * 36);
-    for (let j = 0, q = 0; j < px.length; j += 4, q++) {
-      hist[(px[j] >> 6) * 16 + (px[j + 1] >> 6) * 4 + (px[j + 2] >> 6)]++;
-      gray[q] = 0.299 * px[j] + 0.587 * px[j + 1] + 0.114 * px[j + 2];
-    }
-    if (prevHist) {
-      let dh = 0, dp = 0;
-      for (let j = 0; j < 64; j++) dh += Math.abs(hist[j] - prevHist[j]);
-      for (let j = 0; j < gray.length; j++) dp += Math.abs(gray[j] - prevGray[j]);
-      dh /= 2 * 64 * 36; dp /= gray.length * 255;
-      const recent = diffs.slice(-8);
-      const avgH = recent.length ? recent.reduce((t, d) => t + d[0], 0) / recent.length : 0;
-      const avgP = recent.length ? recent.reduce((t, d) => t + d[1], 0) / recent.length : 0;
-      const hit = (dh > 0.3 && dh > avgH * 3 + 0.08) || (dp > 0.1 && dp > avgP * 3 + 0.04);
-      if (hit && f - lastCut >= fps * 0.4) { cuts.push(f); lastCut = f; }
-      diffs.push([dh, dp]);
-    }
-    prevHist = hist; prevGray = gray;
-
-    if (det.face && i % every === 0) {
-      wc.drawImage(fr.image, 0, 0, dw, dh);
-      const boxes = [];
-      const addFaces = (res, ox) => res.detections.forEach(d => {
-        const b = d.boundingBox, score = d.categories?.[0]?.score ?? 1;
-        if (b.width >= dw * 0.025) boxes.push({ cx: (ox + b.originX + b.width / 2) / k, w: b.width / k, score, kind: "face" });
-      });
-      addFaces(det.face.detect(work), 0);
-      if (!boxes.length && dw > dh) {  //small faces, check each half
-        for (const ox of [0, dw - half.width]) {
-          hc.drawImage(work, ox, 0, half.width, dh, 0, 0, half.width, dh);
-          addFaces(det.face.detect(half), ox);
-        }
-      }
-      if (!boxes.length && det.person && noFace++ % 2 === 0) {  //body detector is slow, every other miss
-        det.person.detect(work).detections.forEach(d => {
-          const b = d.boundingBox, score = d.categories?.[0]?.score ?? 0;
-          boxes.push({ cx: (b.originX + b.width / 2) / k, w: b.width / k, score, kind: "person" });
-        });
-      }
-      samples.push({ f, boxes });
-    }
-    i++;
-    setStep("faces", "active", Math.min(1, (fr.timestamp - t0) / duration));
-  }
-  if (!det.face) setStatus("Face detector couldn't load, so the crop stays centered.", "");
-  return { cuts, samples, found: samples.filter(x => x.boxes.length).length, n: Math.max(n, Math.ceil(duration * fps)), fps };
-}
-
-function gaussSmooth(arr, sigma) {
-  if (sigma < 0.5 || arr.length < 3) return Float32Array.from(arr);
-  const r = Math.ceil(sigma * 3), w = [];
-  for (let j = -r; j <= r; j++) w.push(Math.exp(-(j * j) / (2 * sigma * sigma)));
-  const out = new Float32Array(arr.length);
-  for (let i = 0; i < arr.length; i++) {
-    let s = 0, ws = 0;
-    for (let j = -r; j <= r; j++) {
-      const v = arr[Math.min(arr.length - 1, Math.max(0, i + j))];
-      s += v * w[j + r]; ws += w[j + r];
-    }
-    out[i] = s / ws;
-  }
-  return out;
-}
-
-//pick the main person in a shot
-function pickSubject(samples, vw) {
-  const withBoxes = samples.filter(s => s.boxes.length);
-  if (!withBoxes.length) return [];
-  const faceShare = withBoxes.filter(s => s.boxes.some(b => b.kind === "face")).length / withBoxes.length;
-  const usable = b => faceShare >= 0.3 ? b.kind === "face" && b.score >= 0.5 : b.score >= 0.4;
-  const all = withBoxes.flatMap(s => s.boxes.filter(usable));
-  if (!all.length) return [];
-  //biggest + most confident spot wins (faces x3 vs bodies)
-  const weight = b => (b.kind === "face" ? b.w * 3 : b.w) * b.score;
-  let seed = all[0].cx, best = -1;
-  for (const c of all) {
-    const wgt = all.reduce((t, b) => t + (Math.abs(b.cx - c.cx) < vw * 0.25 ? weight(b) : 0), 0);
-    if (wgt > best) { best = wgt; seed = c.cx; }
-  }
-  //follow them
-  const pts = [];
-  let est = seed;
-  for (const s of samples) {
-    const cands = s.boxes.filter(usable);
-    if (!cands.length) continue;
-    const near = cands.reduce((a, b) => Math.abs(b.cx - est) < Math.abs(a.cx - est) ? b : a);
-    if (Math.abs(near.cx - est) > vw * 0.35) continue;  //someone else / false hit
-    est = est * 0.4 + near.cx * 0.6;
-    pts.push({ f: s.f, x: near.cx });
-  }
-  //drop one-off spikes
-  return pts.map((p, j) => {
-    if (j === 0 || j === pts.length - 1) return p;
-    const v = [pts[j - 1].x, p.x, pts[j + 1].x].sort((a, b) => a - b);
-    return { f: p.f, x: v[1] };
-  });
-}
-
-//crop center per frame
-function buildCameraPath({ cuts, samples, n, fps }, sw, vw) {
-  const path = new Float32Array(n);
-  const lo = vw / 2, hi = sw - vw / 2;
-  const clamp = x => Math.min(hi, Math.max(lo, x));
-  const bounds = [...cuts.filter(c => c < n), n];
-  for (let s = 0; s < bounds.length - 1; s++) {
-    const a = bounds[s], b = bounds[s + 1], len = b - a;
-    if (len <= 0) continue;
-    const track = pickSubject(samples.filter(p => p.f >= a && p.f < b), vw);
-    let shot;
-    if (!track.length) {
-      shot = new Float32Array(len).fill(clamp(sw / 2));
-    } else {
-      //fill gaps between detections
-      const tgt = new Float32Array(len);
-      let j = 0;
-      for (let f = 0; f < len; f++) {
-        const ff = f + a;
-        while (j < track.length - 1 && track[j + 1].f <= ff) j++;
-        const p = track[j], q = track[j + 1];
-        tgt[f] = ff <= track[0].f ? track[0].x : !q ? p.x : p.x + (q.x - p.x) * (ff - p.f) / (q.f - p.f);
-      }
-      const sm = gaussSmooth(tgt, fps * 0.25);
-      let mn = Infinity, mx = -Infinity;
-      for (const v of sm) { mn = Math.min(mn, v); mx = Math.max(mx, v); }
-      if (mx - mn <= vw * 0.4 || len < fps * 0.8) {
-        //stays put -> lock it
-        const sorted = Array.from(sm).sort((x, y) => x - y), med = sorted[sorted.length >> 1];
-        shot = new Float32Array(len).fill(clamp(Math.min(Math.max(med, mx - vw * 0.35), mn + vw * 0.35)));
-      } else {
-        //moves -> follow smoothly
-        const heavy = gaussSmooth(tgt, fps * 0.6);
-        const dz = vw * 0.1, vmax = vw * 0.8 / fps;
-        const cam = new Float32Array(len);
-        let c = clamp(heavy[0]);
-        for (let f = 0; f < len; f++) {
-          const d = heavy[f] - c;
-          if (Math.abs(d) > dz) c += Math.sign(d) * Math.min(vmax, (Math.abs(d) - dz) * 0.12);
-          cam[f] = clamp(c);
-        }
-        shot = gaussSmooth(cam, fps * 0.35).map(clamp);
-      }
-    }
-    path.set(shot, a);
-  }
-  return path;
-}
-
-//cached per crop width
-function cameraFor(vw) {
-  if (!A || !A.scan) return null;
-  const key = Math.round(vw);
-  if (!A.paths) A.paths = {};
-  if (!A.paths[key]) A.paths[key] = buildCameraPath(A.scan, A.sw, vw);
-  const path = A.paths[key], fps = A.scan.fps;
-  return t => path[Math.min(path.length - 1, Math.max(0, Math.round(t * fps)))];
 }
 
 //clean up audio for whisper
@@ -1906,7 +1675,7 @@ function setupClips(D, fresh) {
   renderClipList();
 }
 
-//good cut spots: sentence ends, pauses, scene cuts, quiet bits
+//good cut spots: sentence ends, pauses, quiet bits
 let quietCache = null;
 function quietEnvelope() {
   if (quietCache && quietCache.key === A.key) return quietCache.env;
@@ -1933,7 +1702,6 @@ function cutCandidates() {
     }
   }
   if (A && A.key === fileKey(currentFile)) {
-    if (A.scan) for (const f of A.scan.cuts) if (f > 0) c.push({ t: f / A.scan.fps, score: 1.5 });
     if (!words || !words.length) {
       const env = quietEnvelope(), max = Math.max(...env) || 1;
       for (let k = 2; k < env.length - 2; k++)
@@ -1986,7 +1754,7 @@ function renderClipList() {
     const len = document.createElement("b"); len.textContent = fmt(c.b - c.a);
     row.append(go, span, len); list.appendChild(row);
   });
-  const analyzed = A && A.key === fileKey(currentFile) && (A.words || A.scan);
+  const analyzed = A && A.key === fileKey(currentFile);
   $("clipNote").textContent = clips.length > 1 && S.natural && !analyzed
     ? "Cut points get fine-tuned to pauses once the video is processed." : "";
   $("render").textContent = clips.length > 1 ? `Render ${clips.length} clips` : "Render video";
